@@ -1,122 +1,152 @@
-name: Build Bootable GKI Kernel 5.15 (SM-M146B)
+name: Build SM-M146B Overclock Kernel + KernelSU (5.15)
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - '.github/workflows/build_kernel.yml'
+      - 'arch/arm64/boot/dts/exynos/**'
+      - 'drivers/soc/samsung/cal-if/**'
+      - 'drivers/devfreq/exynos/**'
 
 jobs:
-  build-kernel:
+  build-sm-m146b-oc:
     runs-on: ubuntu-22.04
+    timeout-minutes: 90
+
     steps:
-      - name: Maximize Build Space & Swap (10GB for Full LTO)
+      - name: Free Disk Space on Runner
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
-          sudo swapoff -a || true
-          sudo fallocate -l 10G /mnt/swapfile
-          sudo chmod 600 /mnt/swapfile
-          sudo mkswap /mnt/swapfile
-          sudo swapon /mnt/swapfile
-          free -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android
           df -h
 
-      - name: Install Dependencies
+      - name: Install Build Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache curl flex git gnupg gperf imagemagick libelf-dev liblz4-tool libncurses5-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 device-tree-compiler cpio
+          sudo apt-get install -y bc bison build-essential ccache curl flex git libssl-dev \
+            libelf-dev libncurses5-dev lz4 python3 python-is-python3 unzip wget zip \
+            device-tree-compiler cpio
 
-      - name: Download Android Clang 14.0.6 (r450784d)
-        run: |
-          mkdir -p ~/toolchain/clang-r450784d
-          cd ~/toolchain/clang-r450784d
-          curl -fL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android13-release/clang-r450784d.tar.gz" -o clang.tar.gz
-          tar -xzf clang.tar.gz
-          rm clang.tar.gz
+      - name: Checkout Kernel Source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
-      - name: Clone AOSP GKI android13-5.15-lts
+      - name: Download AOSP Clang 14.0.6 (r450784d) & mkbootimg
         run: |
-          git clone --depth=1 -b android13-5.15-lts https://android.googlesource.com/kernel/common ~/kernel
-          cd ~/kernel
-          head -n 5 Makefile
+          mkdir -p toolchain/clang tools/mkbootimg
+          wget -q https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android13-release/clang-r450784d.tar.gz -O clang.tar.gz
+          tar -xzf clang.tar.gz -C toolchain/clang
+          rm -f clang.tar.gz
+          wget -q https://android.googlesource.com/platform/system/tools/mkbootimg/+archive/refs/heads/android13-release.tar.gz -O mkbootimg.tar.gz
+          tar -xzf mkbootimg.tar.gz -C tools/mkbootimg
+          rm -f mkbootimg.tar.gz
 
-      - name: Integrate KernelSU (v0.9.5 Stable for 5.15)
+      - name: Integrate KernelSU (v0.9.5)
         run: |
-          cd ~/kernel
-          curl -fsSL "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s v0.9.5
+          curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s v0.9.5
 
-      - name: Configure Kernel (Full LTO + CFI Permissive + KSU + BBR + 1000Hz)
+      - name: Apply Overclock & Overvolt Patches (fvmap.c, exynos-devfreq.c, DTS)
         run: |
-          cd ~/kernel
-          export PATH="$HOME/toolchain/clang-r450784d/bin:$PATH"
-          export ARCH=arm64
-          export SUBARCH=arm64
-          export LLVM=1
-          export LLVM_IAS=1
-          make O=out gki_defconfig
-          ./scripts/config --file out/.config \
-            --set-str LOCALVERSION "-android13-8-CustomGaming" \
-            -d LOCALVERSION_AUTO \
-            -d WERROR \
-            -d TRIM_UNUSED_KSYMS \
-            -d LTO_NONE \
-            -d LTO_CLANG_THIN \
-            -e LTO \
-            -e LTO_CLANG \
-            -e LTO_CLANG_FULL \
-            -e CFI_CLANG \
-            -e CFI_CLANG_SHADOW \
-            -e CFI_PERMISSIVE \
-            -e SHADOW_CALL_STACK \
-            -e MODVERSIONS \
-            -e AUDIT \
-            -e SECURITY_SELINUX \
+          python3 - << 'EOF'
+          import os
+
+          # 1. Patch drivers/soc/samsung/cal-if/fvmap.c (Override ECT rate & volt)
+          fvmap_path = "drivers/soc/samsung/cal-if/fvmap.c"
+          if os.path.exists(fvmap_path):
+              with open(fvmap_path, "r") as f:
+                  src = f.read()
+              hook = """table[j].rate = old_table[j].rate;
+                  table[j].volt = old_table[j].volt;
+                  if (table[j].rate == 2093000) {
+                      table[j].rate = 2535000;
+                      table[j].volt += 37500;
+                  } else if (table[j].rate == 949000) {
+                      table[j].rate = 1053000;
+                      table[j].volt = 781250;
+                  } else if (table[j].rate == 2400000) {
+                      table[j].rate = 2600000;
+                      table[j].volt += 50000;
+                  }"""
+              if "table[j].volt = 781250;" not in src:
+                  src = src.replace(
+                      "table[j].rate = old_table[j].rate;\n\t\t\t\ttable[j].volt = old_table[j].volt;",
+                      hook
+                  )
+                  with open(fvmap_path, "w") as f:
+                      f.write(src)
+                  print("Patched fvmap.c successfully.")
+
+          # 2. Patch drivers/devfreq/exynos/exynos-devfreq.c (MIF max_freq clamp)
+          df_path = "drivers/devfreq/exynos/exynos-devfreq.c"
+          if os.path.exists(df_path):
+              with open(df_path, "r") as f:
+                  df_src = f.read()
+              target = "for (i = 0; i < data->max_state; i++) {"
+              override_code = """if (data->dfs_id == 0x0b040000 && data->max_freq < 2535000) {
+                  data->max_freq = 2535000;
+                  data->pm_qos_max_freq = 2535000;
+              }
+              for (i = 0; i < data->max_state; i++) {"""
+              if "0x0b040000" not in df_src and target in df_src:
+                  df_src = df_src.replace(target, override_code, 1)
+                  with open(df_path, "w") as f:
+                      f.write(df_src)
+                  print("Patched exynos-devfreq.c successfully.")
+
+          # 3. Patch s5e8535.dtsi (GPU & MIF clock limits)
+          dts_path = "arch/arm64/boot/dts/exynos/s5e8535.dtsi"
+          if os.path.exists(dts_path):
+              with open(dts_path, "r") as f:
+                  dts = f.read()
+              dts = dts.replace("gpu_max_clock = <949000>;", "gpu_max_clock = <1053000>;")
+              dts = dts.replace("949000 78 100", "1053000 78 100")
+              dts = dts.replace("<2093000 421000 676000 676000 2093000", "<2535000 421000 676000 676000 2535000")
+              with open(dts_path, "w") as f:
+                  f.write(dts)
+              print("Patched s5e8535.dtsi successfully.")
+          EOF
+
+      - name: Configure Defconfig (GKI / M14x + Full LTO + CFI Permissive)
+        run: |
+          export PATH="$PWD/toolchain/clang/bin:$PATH"
+          DEFCONFIG="gki_defconfig"
+          [ -f "arch/arm64/configs/m14x_defconfig" ] && DEFCONFIG="m14x_defconfig"
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 $DEFCONFIG
+          scripts/config --file out/.config \
+            -d SAMSUNG_PRODUCT_SHIP \
+            -d SECURITY_DEFEX \
             -e KSU \
-            -e KPROBES \
-            -e HAVE_KPROBES \
-            -e KPROBE_EVENTS \
-            -e TCP_CONG_ADVANCED \
-            -e TCP_CONG_BBR \
-            -e DEFAULT_BBR \
-            --set-str DEFAULT_TCP_CONG "bbr" \
-            -e NET_SCH_FQ_CODEL \
-            -e NET_SCH_FQ \
-            -e HZ_1000 \
-            -d HZ_250 \
-            -d DEBUG_INFO \
-            -d DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT
-          make O=out olddefconfig
+            -e CFI_PERMISSIVE \
+            -e LTO_CLANG_FULL
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
 
-      - name: Compile Kernel Image
+      - name: Compile Kernel Image & Device Tree (DTBs)
         run: |
-          set -o pipefail
-          cd ~/kernel
-          export PATH="$HOME/toolchain/clang-r450784d/bin:$PATH"
-          export ARCH=arm64
-          export SUBARCH=arm64
-          export LLVM=1
-          export LLVM_IAS=1
-          make O=out prepare
-          make -j$(nproc) O=out security/selinux/
-          find out/security/selinux -name "*.h" -exec cp -v {} security/selinux/include/ \; 2>/dev/null || true
-          if ! make -j$(nproc) O=out Image 2>&1 | tee ~/build.log; then
-            echo "=== EXACT COMPILER ERRORS ==="
-            grep -E "error:|undefined reference|ld.lld:" ~/build.log | tail -n 30
-            exit 1
-          fi
+          export PATH="$PWD/toolchain/clang/bin:$PATH"
+          make -j$(nproc --all) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 Image dtbs
+          ls -lh out/arch/arm64/boot/Image
+          find out/arch/arm64/boot/dts/ -name "*.dtb" -exec ls -lh {} +
 
-      - name: Package AnyKernel3 GKI Zip (FKM Ready)
+      - name: Generate GKI boot_oc.img & Bundle DTB
         run: |
-          mkdir -p ~/out_release
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ~/AnyKernel3
-          cp ~/kernel/out/arch/arm64/boot/Image ~/AnyKernel3/Image
-          sed -i 's/do.devicecheck=1/do.devicecheck=0/g' ~/AnyKernel3/anykernel.sh
-          sed -i 's/BLOCK=\/dev\/block\/platform\/omap\/omap_hsmmc.0\/by-name\/boot;/BLOCK=\/dev\/block\/by-name\/boot;/g' ~/AnyKernel3/anykernel.sh
-          sed -i 's/IS_SLOT_DEVICE=0;/IS_SLOT_DEVICE=0;\nNO_RAMDISK=1;/g' ~/AnyKernel3/anykernel.sh
-          sed -i 's/dump_boot;/split_boot;/g' ~/AnyKernel3/anykernel.sh
-          sed -i 's/write_boot;/flash_boot;/g' ~/AnyKernel3/anykernel.sh
-          cd ~/AnyKernel3
-          zip -r9 ~/out_release/FKM_CustomKernel_SM-M146B_5.15_KSU.zip * -x .git README.md *placeholder
+          mkdir -p release_out
+          cp out/arch/arm64/boot/Image release_out/Image
+          cat out/arch/arm64/boot/dts/exynos/*.dtb > release_out/dtb_merged.img
 
-      - name: Upload FKM Flashable Zip
+          python3 tools/mkbootimg/mkbootimg.py \
+            --header_version 4 \
+            --kernel release_out/Image \
+            --os_version 13.0.0 \
+            --os_patch_level 2026-09 \
+            --output release_out/boot_oc.img
+          truncate -s 67108864 release_out/boot_oc.img
+          ls -lh release_out/
+
+      - name: Upload Overclock Kernel Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: FKM-Flashable-SM-M146B-5.15
-          path: ~/out_release/FKM_CustomKernel_SM-M146B_5.15_KSU.zip
+          name: SM-M146B-Overclock-Kernel-5.15
+          path: release_out/*
+          retention-days: 14
