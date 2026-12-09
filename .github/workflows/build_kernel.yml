@@ -35,13 +35,10 @@ jobs:
 
       - name: Download AOSP Clang 14.0.6 (r450784d) & mkbootimg
         run: |
-          mkdir -p toolchain/clang tools/mkbootimg
-          wget -q https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android13-release/clang-r450784d.tar.gz -O clang.tar.gz
-          tar -xzf clang.tar.gz -C toolchain/clang
-          rm -f clang.tar.gz
-          wget -q https://android.googlesource.com/platform/system/tools/mkbootimg/+archive/refs/heads/android13-release.tar.gz -O mkbootimg.tar.gz
-          tar -xzf mkbootimg.tar.gz -C tools/mkbootimg
-          rm -f mkbootimg.tar.gz
+          mkdir -p toolchain tools
+          git clone --depth=1 https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r450784d.git toolchain/clang
+          git clone --depth=1 https://github.com/LineageOS/android_system_tools_mkbootimg.git tools/mkbootimg
+          toolchain/clang/bin/clang --version
 
       - name: Integrate KernelSU (v0.9.5)
         run: |
